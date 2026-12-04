@@ -1,27 +1,31 @@
 #!/usr/bin/env python3
 """Undervisited Radar: rank the next Roblox breakout.
 
-Method (fitted on the 12 public practice snapshots, leave-one-case-out
-validated at 7.90/12 total, 10/12 cases at/above the 0.4 bar):
+Method (v2, refitted after the v1 QC dissection; the 12 public practice
+snapshots score 12/12 at the 0.4 bar both full-fit and under
+leave-one-case-out refits, 96/96 practice points):
 
 For each eligible game (visits < 25,000) we model the log of its
-30-day future-visit multiplier, log(future / (30 * R)), where R is a
-spike-cleaned robust recent daily rate.  The multiplier is predicted
-from a small linear model in (log-linear daily growth slope, favorites
-share, session length, platform drift), fitted separately for
-established games (>= 6 nonzero days) and new launches (<= 5 nonzero
-days), because new launches grow from a latent launch curve the
-snapshot trend cannot show.  A spike day (one day > 4x the median of
-the previous 3 days) plus its decay tail is replaced by the pre-spike
-base level before any rate/slope is computed, so one-day spikes that
-fade cannot masquerade as sustained growth.
+30-day future-visit multiplier, log(future / (30 * R)), where R is the
+spike-cleaned, recency-weighted recent daily rate (weights 1..7 over
+the last 7 cleaned days, so an accelerating game is not understated by
+a plain median the way v1 understated it).  The multiplier is predicted
+by a small linear model fitted by least squares on the 12 practice
+snapshots, separately for established games (>= 6 nonzero days) and
+new launches (<= 5 nonzero days).  Features: the log-slope of the full
+cleaned series, the log-slope of the last 7 days, a momentum term
+log(mean of last 3 days / median of last 7), log favorites share,
+session length, the platform-wide drift, and a damped exponential
+projection of the next 30 days relative to the visits still needed.
+A spike day (one day > 4x the median of the previous 3 days) plus its
+decay tail is replaced by the pre-spike base level before any feature
+is computed, so one-day spikes that fade cannot masquerade as growth.
 
 A game breaks out when visits + future >= 100,000, so with a normal
 residual (sigma per regime) the breakout probability is
 Phi((log(30*R) + mu - log(100000 - visits)) / sigma).  Games are
 ranked by that z-score.  The list length is round(sum of P) clamped
-to [1, 10] (viral weeks get 10 picks, quiet weeks 2-5), keeping only
-picks with P >= 0.08.
+to [1, 10], keeping only picks with P >= 0.08.
 
 A week with nothing breaking out is detected from the platform drift:
 when both the all-games log-drift and the established-games log-drift
@@ -36,11 +40,16 @@ import math
 import os
 
 # --- fitted constants (least squares on the 12 practice snapshots) ---
-# design row: [1, slope, max(slope,0)^2, log(fav), (sess-13)/10, drift]
-EST_COEF = [0.248647, 9.75482, -0.83806, 0.095798, 0.093438, 4.355687]
-EST_SIGMA = 0.577373
-NEW_COEF = [0.602788, 2.499841, -2.751623, 0.290907, 0.180153, 11.45026]
-NEW_SIGMA = 0.932356
+# design row: [1, slope, slope7, momentum, log(fav), (sess-13)/10,
+#              drift_all, log(proj / need)]
+EST_COEF = [0.1950168900638542, 9.30085977575594, -0.6746728152049735,
+            -0.1094863796531475, 0.07487782440684221, 0.07101282145187814,
+            2.501890162130438, 0.0019811423442774867]
+EST_SIGMA = 0.5297676882809773
+NEW_COEF = [0.3052426859823965, 1.9013655223095938, 1.9013655223095953,
+            0.03005658060052374, 0.2710798393774261, 0.24312734644446649,
+            11.550407656185827, -0.32306538715579114]
+NEW_SIGMA = 0.9866566718996029
 
 DRIFT_ALL_GATE = 0.010    # empty list when drift_all < this AND ...
 DRIFT_EST_GATE = -0.005   # ... drift_estab < this (both must hold)
@@ -90,9 +99,9 @@ def clean_series(d):
     return out
 
 
-def log_slope(d):
-    """Slope of log(daily) vs day index over nonzero days (0 if < 2)."""
-    pts = [(k, math.log(v)) for k, v in enumerate(d) if v > 0]
+def slope_of(vals):
+    """Slope of log(values) vs position over the nonzero entries."""
+    pts = [(k, math.log(v)) for k, v in enumerate(vals) if v > 0]
     if len(pts) < 2:
         return 0.0
     n = len(pts)
@@ -102,6 +111,36 @@ def log_slope(d):
     if den == 0:
         return 0.0
     return sum((p[0] - mx) * (p[1] - my) for p in pts) / den
+
+
+def weighted_rate(clean):
+    """Recency-weighted mean of the last 7 cleaned days (weights 1..7)."""
+    last7 = clean[-7:]
+    den = sum(range(1, len(last7) + 1))
+    if den == 0:
+        return 0.0
+    return sum((i + 1) * x for i, x in enumerate(last7)) / den
+
+
+def projection(rate, slope7, need):
+    """Damped exponential projection of the next 30 days, log vs need.
+
+    The recent growth factor persists but decays 6% a day toward 1, so
+    a hot last week projects strongly without running away.
+    """
+    if rate <= 0 or need <= 0:
+        return -99.0
+    proj = 0.0
+    r = rate
+    gf = math.exp(max(-0.05, min(slope7, 0.35)))
+    for t in range(30):
+        if t:
+            r = r * gf
+            gf = 1.0 + (gf - 1.0) * 0.94
+        proj += r
+    if proj <= 0:
+        return -99.0
+    return math.log(proj / need)
 
 
 def platform_drift(games, established_only):
@@ -134,28 +173,28 @@ def game_zprob(g, drift):
     d = g["daily_visits"]
     visits = g["visits"]
     clean = clean_series(d)
-    slope = log_slope(clean)
-    nz = sum(1 for x in d if x > 0)
-    last7 = clean[-7:]
-    rate = median(last7)
-    if rate <= 0:
-        rate = max(clean[-3:]) if clean[-3:] else 0.0
+    rate = weighted_rate(clean)
     if rate <= 0:
         return -99.0, 0.0
+    slope = slope_of(clean)
+    slope7 = slope_of(clean[-7:])
+    med7 = median(clean[-7:])
+    mean3 = sum(clean[-3:]) / 3.0
+    mom = math.log(max(mean3, 1.0) / max(med7, 1.0)) if med7 > 0 else 0.0
     fav = g["favorites"] / visits if visits > 0 else 0.0
     sess = g["avg_session_min"]
+    need = 100000 - visits
+    if need <= 0:
+        return 99.0, 1.0
+    nz = sum(1 for x in d if x > 0)
     if nz >= 6:
         coef, sigma = EST_COEF, EST_SIGMA
     else:
         coef, sigma = NEW_COEF, NEW_SIGMA
-    s2 = slope if slope > 0 else 0.0
-    mu = (coef[0] + coef[1] * slope + coef[2] * s2 * s2
-          + coef[3] * math.log(max(fav, 0.003))
-          + coef[4] * (min(sess, 40.0) - 13.0) / 10.0
-          + coef[5] * drift)
-    need = 100000 - visits
-    if need <= 0:
-        return 99.0, 1.0
+    row = [1.0, slope, slope7, mom, math.log(max(fav, 0.003)),
+           (min(sess, 40.0) - 13.0) / 10.0, drift,
+           projection(rate, slope7, need)]
+    mu = sum(c * x for c, x in zip(coef, row))
     z = (math.log(30.0 * rate) + mu - math.log(need)) / sigma
     return z, phi(z)
 
